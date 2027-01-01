@@ -14,6 +14,7 @@ use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use hotkey::HotkeyController;
 use models::{ModelEvent, ModelPaths};
 use serde::Serialize;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,13 @@ use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+// GlobalHotKeyManager روی ویندوز شامل هندل پنجره Win32 (*mut c_void) است و Send/Sync نیست؛
+// همچنین برای دریافت WM_HOTKEY باید روی ترد اصلی (دارای حلقه پیام Win32/WebView2) ایجاد شود.
+thread_local! {
+    static MAIN_HOTKEY_CTRL: RefCell<Option<HotkeyController>> = const { RefCell::new(None) };
+}
+
+/// تمامی فیلدهای AppState باید Send + Sync + 'static باشند.
 struct AppState {
     config: Mutex<AppConfig>,
     model_paths: Mutex<Option<ModelPaths>>,
@@ -29,7 +37,6 @@ struct AppState {
     typing_mode: Mutex<TypingMode>,
     worker: Mutex<Option<AsrWorker>>,
     file_cancel: Mutex<Option<Arc<AtomicBool>>>,
-    hotkey_ctrl: Mutex<Option<HotkeyController>>,
     hotkey_id: Mutex<Option<u32>>,
 }
 
@@ -98,6 +105,32 @@ fn str_to_mode(s: &str) -> TypingMode {
     }
 }
 
+/// ثبت یا تغییر کلید میانبر سراسری روی ترد اصلی (امن از نظر Send/Sync و حلقه پیام Win32)
+fn register_hotkey_on_main_thread(app: &AppHandle, shortcut: String) -> Result<u32, String> {
+    let (tx, rx) = crossbeam_channel::bounded::<Result<u32, String>>(1);
+    app.run_on_main_thread(move || {
+        let res = MAIN_HOTKEY_CTRL.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if let Some(ctrl) = guard.as_mut() {
+                ctrl.register(&shortcut)
+            } else {
+                match HotkeyController::new(&shortcut) {
+                    Ok((ctrl, id)) => {
+                        *guard = Some(ctrl);
+                        Ok(id)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        });
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("خطا در ارسال دستور کلید میانبر به ترد اصلی: {e}"))?;
+
+    rx.recv_timeout(Duration::from_secs(3))
+        .map_err(|_| "پاسخی از ترد اصلی برای ثبت کلید میانبر دریافت نشد.".to_string())?
+}
+
 fn emit_model_check(app: AppHandle, auto_download: bool) {
     let state = app.state::<AppState>();
     if state.is_downloading.swap(true, Ordering::SeqCst) {
@@ -147,7 +180,6 @@ fn emit_model_check(app: AppHandle, auto_download: bool) {
 fn start_recording_internal(app: &AppHandle, forced_mode: Option<TypingMode>) -> Result<(), String> {
     let state = app.state::<AppState>();
 
-    // در صورت فعال بودن ضبط قبلی، دوباره شروع نکن
     if state.worker.lock().unwrap().is_some() {
         return Ok(());
     }
@@ -310,17 +342,9 @@ fn save_settings(
 ) -> Result<AppConfig, String> {
     let normalized_hotkey = hotkey.replace(" + ", "+").trim().to_string();
 
-    // به‌روزرسانی کلید میانبر سراسری
     if !normalized_hotkey.is_empty() {
-        let mut hk_guard = state.hotkey_ctrl.lock().unwrap();
-        if let Some(ctrl) = hk_guard.as_mut() {
-            let new_id = ctrl.register(&normalized_hotkey)?;
-            *state.hotkey_id.lock().unwrap() = Some(new_id);
-        } else {
-            let (ctrl, new_id) = HotkeyController::new(&normalized_hotkey)?;
-            *hk_guard = Some(ctrl);
-            *state.hotkey_id.lock().unwrap() = Some(new_id);
-        }
+        let new_id = register_hotkey_on_main_thread(&app, normalized_hotkey.clone())?;
+        *state.hotkey_id.lock().unwrap() = Some(new_id);
     }
 
     let mut cfg = state.config.lock().unwrap();
@@ -467,13 +491,7 @@ fn copy_to_clipboard(text: String) -> Result<(), String> {
 
 fn main() {
     let config = AppConfig::load();
-    let (hk_ctrl, hk_id) = match HotkeyController::new(&config.hotkey) {
-        Ok((c, id)) => (Some(c), Some(id)),
-        Err(e) => {
-            eprintln!("Hotkey init warning: {e}");
-            (None, None)
-        }
-    };
+    let initial_hotkey = config.hotkey.clone();
 
     let app_state = AppState {
         config: Mutex::new(config),
@@ -483,8 +501,7 @@ fn main() {
         typing_mode: Mutex::new(TypingMode::InAppTextBox),
         worker: Mutex::new(None),
         file_cancel: Mutex::new(None),
-        hotkey_ctrl: Mutex::new(hk_ctrl),
-        hotkey_id: Mutex::new(hk_id),
+        hotkey_id: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -504,11 +521,25 @@ fn main() {
             save_text_file,
             copy_to_clipboard,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
+
+            // مقداردهی GlobalHotKeyManager روی ترد اصلی (دارای حلقه پیام Win32)
+            match HotkeyController::new(&initial_hotkey) {
+                Ok((ctrl, id)) => {
+                    MAIN_HOTKEY_CTRL.with(|cell| {
+                        *cell.borrow_mut() = Some(ctrl);
+                    });
+                    *handle.state::<AppState>().hotkey_id.lock().unwrap() = Some(id);
+                }
+                Err(e) => {
+                    eprintln!("Hotkey init warning: {e}");
+                }
+            }
+
             emit_model_check(handle.clone(), true);
 
-            // رشته گوش دادن به کلید میانبر سراسری (پیش‌فرض F9)
+            // رشته گوش دادن به رویدادهای کلید میانبر سراسری (پیش‌فرض F9)
             thread::spawn(move || loop {
                 while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
                     if ev.state == HotKeyState::Pressed {
