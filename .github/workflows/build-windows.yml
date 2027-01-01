@@ -1,0 +1,74 @@
+name: Build Windows Executable (TinyASR FA - Tauri v2)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (edition 2024 compatible)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Verify Rust version (>= 1.85 required for edition 2024)
+        run: rustc --version && cargo --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Build Tauri v2 release executable (no Node/npm required)
+        working-directory: src-tauri
+        shell: pwsh
+        run: |
+          if (Test-Path "Cargo.lock") {
+            cargo build --release --locked
+          } else {
+            cargo build --release
+          }
+
+      - name: Stage executable and helper files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist\models" | Out-Null
+          Copy-Item "src-tauri\target\release\tinyasr-fa.exe" "dist\" -Force
+          Copy-Item "setup_models.ps1" "dist\" -Force
+          Copy-Item "README.md" "dist\" -Force
+
+      - name: Download TinyASR models (optional plug-and-play bundle)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest `
+            -Uri "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-fa.tzf.gz" `
+            -OutFile "dist\models\en-fa.tzf.gz" `
+            -UseBasicParsing
+          Invoke-WebRequest `
+            -Uri "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz" `
+            -OutFile "dist\models\silero_vad.onnx.gz" `
+            -UseBasicParsing
+          Write-Host "Models bundled into dist\models\" -ForegroundColor Green
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyasr-fa-windows-exe
+          path: dist/
+          retention-days: 30
