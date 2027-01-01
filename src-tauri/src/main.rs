@@ -427,7 +427,7 @@ fn transcribe_audio_file(
         let res = file_transcriber::run_file_transcription(
             paths,
             &path_buf,
-            cfg.language,
+            cfg.language.clone(),
             cfg.effective_threads(),
             second_pass,
             cancel,
